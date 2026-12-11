@@ -38,6 +38,8 @@
             this.TaskPanel = new System.Windows.Forms.Panel();
             this.splitContainer1 = new System.Windows.Forms.SplitContainer();
             this.splitContainer2 = new System.Windows.Forms.SplitContainer();
+            this.label5 = new System.Windows.Forms.Label();
+            this.searchTextBox = new System.Windows.Forms.TextBox();
             this.statusFilterComboBox = new System.Windows.Forms.ComboBox();
             this.label3 = new System.Windows.Forms.Label();
             this.taskCompletedCheckBox = new System.Windows.Forms.CheckBox();
@@ -49,6 +51,7 @@
             this.taskDescriptionTextBox = new System.Windows.Forms.TextBox();
             this.label1 = new System.Windows.Forms.Label();
             this.taskTitleTextBox = new System.Windows.Forms.TextBox();
+            this.taskCountsLabel = new System.Windows.Forms.Label();
             this.TaskPanel.SuspendLayout();
             ((System.ComponentModel.ISupportInitialize)(this.splitContainer1)).BeginInit();
             this.splitContainer1.Panel1.SuspendLayout();
@@ -137,6 +140,7 @@
             // 
             // TaskPanel
             // 
+            this.TaskPanel.Controls.Add(this.taskCountsLabel);
             this.TaskPanel.Controls.Add(this.deleteTaskButton);
             this.TaskPanel.Controls.Add(this.createTaskButton);
             this.TaskPanel.Controls.Add(this.editTaskButton);
@@ -181,6 +185,8 @@
             // 
             // splitContainer2.Panel1
             // 
+            this.splitContainer2.Panel1.Controls.Add(this.label5);
+            this.splitContainer2.Panel1.Controls.Add(this.searchTextBox);
             this.splitContainer2.Panel1.Controls.Add(this.statusFilterComboBox);
             this.splitContainer2.Panel1.Controls.Add(this.label3);
             // 
@@ -191,9 +197,28 @@
             this.splitContainer2.SplitterDistance = 264;
             this.splitContainer2.TabIndex = 1;
             // 
+            // label5
             // 
+            this.label5.AutoSize = true;
+            this.label5.Font = new System.Drawing.Font("Comic Sans MS", 12F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(204)));
+            this.label5.Location = new System.Drawing.Point(18, 19);
+            this.label5.Margin = new System.Windows.Forms.Padding(18, 16, 3, 8);
+            this.label5.Name = "label5";
+            this.label5.Size = new System.Drawing.Size(75, 28);
+            this.label5.TabIndex = 19;
+            this.label5.Text = "Поиск";
             // 
+            // searchTextBox
             // 
+            this.searchTextBox.BackColor = System.Drawing.Color.Linen;
+            this.searchTextBox.Font = new System.Drawing.Font("Comic Sans MS", 12F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(204)));
+            this.searchTextBox.Location = new System.Drawing.Point(22, 56);
+            this.searchTextBox.Margin = new System.Windows.Forms.Padding(20, 0, 20, 8);
+            this.searchTextBox.MaxLength = 200;
+            this.searchTextBox.Name = "searchTextBox";
+            this.searchTextBox.Size = new System.Drawing.Size(284, 35);
+            this.searchTextBox.TabIndex = 17;
+            this.searchTextBox.TextChanged += new System.EventHandler(this.searchTextBox_TextChanged);
             // 
             // statusFilterComboBox
             // 
@@ -332,7 +357,16 @@
             this.taskTitleTextBox.Size = new System.Drawing.Size(1012, 35);
             this.taskTitleTextBox.TabIndex = 8;
             // 
+            // taskCountsLabel
             // 
+            this.taskCountsLabel.AutoSize = true;
+            this.taskCountsLabel.Font = new System.Drawing.Font("Comic Sans MS", 12F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(204)));
+            this.taskCountsLabel.Location = new System.Drawing.Point(514, 5);
+            this.taskCountsLabel.Margin = new System.Windows.Forms.Padding(18, 16, 3, 8);
+            this.taskCountsLabel.Name = "taskCountsLabel";
+            this.taskCountsLabel.Size = new System.Drawing.Size(20, 28);
+            this.taskCountsLabel.TabIndex = 20;
+            this.taskCountsLabel.Text = "-";
             // 
             // TaskForm
             // 
@@ -382,5 +416,8 @@
         private System.Windows.Forms.SplitContainer splitContainer2;
         private System.Windows.Forms.Label label3;
         private System.Windows.Forms.ComboBox statusFilterComboBox;
+        private System.Windows.Forms.Label label5;
+        private System.Windows.Forms.TextBox searchTextBox;
+        private System.Windows.Forms.Label taskCountsLabel;
     }
 }
