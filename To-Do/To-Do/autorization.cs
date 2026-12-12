@@ -1,7 +1,11 @@
-using System;
+﻿using System;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Runtime.Serialization;
+using System.Security.Cryptography;
 using System.Threading.Tasks;
 using System.Windows.Forms;
-using MySqlConnector;
 
 namespace To_Do
 {
@@ -10,7 +14,32 @@ namespace To_Do
         public autorization()
         {
             InitializeComponent();
-            rememberMeCheckBox.Visible = false;
+        }
+
+        protected override async void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+
+            await RunAuthAsync(async () =>
+            {
+                string token = RememberedSession.Load();
+                if (token == null)
+                    return;
+
+                TodoSession session;
+                try
+                {
+                    session = await TodoApiClient.RestoreAsync(token);
+                }
+                catch (TodoApiException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
+                {
+                    RememberedSession.Clear();
+                    return;
+                }
+
+                if (!IsDisposed)
+                    OpenTasksForm(session);
+            });
         }
 
         private void showpasswordcheckbox_CheckedChanged(object sender, EventArgs e)
@@ -18,100 +47,125 @@ namespace To_Do
             passwordTextBox.UseSystemPasswordChar = !showpasswordcheckbox.Checked;
         }
 
+        private void rememberMeCheckBox_CheckedChanged(object sender, EventArgs e)
+        {
+            // Выбор читается при входе.
+        }
+
         private async void signInButton_Click(object sender, EventArgs e)
         {
-            await AuthenticateAsync(false);
+            string username = loginTextBox.Text.Trim();
+            string password = passwordTextBox.Text;
+            if (!ValidateCredentials(username, password))
+                return;
+
+            bool rememberMe = rememberMeCheckBox.Checked;
+            await RunAuthAsync(async () =>
+            {
+                TodoSession session = await TodoApiClient.SignInAsync(username, password, rememberMe);
+                if (IsDisposed)
+                    return;
+
+                try
+                {
+                    RememberedSession.Clear();
+                    if (rememberMe)
+                        RememberedSession.Save(session.Token);
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
+                    ex is CryptographicException)
+                {
+                    MessageBox.Show(this, "Не удалось обновить настройки автовхода на этом компьютере.", Text);
+                }
+
+                if (!IsDisposed)
+                    OpenTasksForm(session);
+            });
         }
 
         private async void registerButton_Click(object sender, EventArgs e)
         {
-            await AuthenticateAsync(true);
-        }
-
-        private async Task AuthenticateAsync(bool register)
-        {
             string username = loginTextBox.Text.Trim();
             string password = passwordTextBox.Text;
-            string settings = Environment.GetEnvironmentVariable("TODO_DB_CONNECTION_STRING");
-            if (string.IsNullOrWhiteSpace(settings))
-            {
-                MessageBox.Show(this, "Задайте TODO_DB_CONNECTION_STRING и перезапустите программу.");
+            if (!ValidateCredentials(username, password))
                 return;
-            }
-            if (username.Length == 0 || username.Length > 100 ||
-                string.IsNullOrWhiteSpace(password) || password.Length > 1024)
+
+            await RunAuthAsync(async () =>
             {
-                MessageBox.Show(this, "Проверьте логин и пароль.");
-                return;
-            }
-            signInButton.Enabled = registerButton.Enabled = false;
+                await TodoApiClient.RegisterAsync(username, password);
+                if (!IsDisposed)
+                    MessageBox.Show(this, "Пользователь добавлен. Теперь можно войти.", Text);
+            });
+        }
+
+        private bool ValidateCredentials(string username, string password)
+        {
+            if (username.Length > 0 && username.Length <= 100 &&
+                !string.IsNullOrWhiteSpace(password) && password.Length <= 1024)
+                return true;
+
+            MessageBox.Show(this, "Введите логин до 100 символов и пароль до 1024 символов.", Text);
+            return false;
+        }
+
+        private async Task RunAuthAsync(Func<Task> work)
+        {
+            SignInControlsEnabled(false);
             try
             {
-                uint id = await Task.Run(() => AccessAccount(settings, username, password, register));
-                if (IsDisposed) return;
-                if (register)
-                    MessageBox.Show(this, "Пользователь добавлен. Теперь можно войти.");
-                else if (id == 0)
-                    MessageBox.Show(this, "Неверный логин или пароль.");
-                else
-                    OpenTasks(id);
+                await work();
             }
-            catch (MySqlException ex)
+            catch (TodoApiException ex)
             {
-                if (!IsDisposed) MessageBox.Show(this, ex.Number == 1062 ? "Логин уже занят." : "Ошибка подключения или запроса MySQL.");
+                if (!IsDisposed)
+                    MessageBox.Show(this, ex.Message, Text);
             }
-            catch (ArgumentException)
+            catch (Exception ex) when (ex is HttpRequestException || ex is TaskCanceledException ||
+                ex is SerializationException || ex is FormatException)
             {
-                if (!IsDisposed) MessageBox.Show(this, "Проверьте формат строки подключения.");
+                if (!IsDisposed)
+                    MessageBox.Show(this, "Проверьте, что сервер To-Do запущен на 127.0.0.1:8080.", Text);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
+                ex is CryptographicException)
+            {
+                if (!IsDisposed)
+                    MessageBox.Show(this, "Не удалось прочитать данные автовхода на этом компьютере.", Text);
             }
             finally
             {
-                if (!IsDisposed) signInButton.Enabled = registerButton.Enabled = true;
+                if (!IsDisposed)
+                    SignInControlsEnabled(true);
             }
         }
 
-        private static uint AccessAccount(string settings, string username, string password, bool register)
+        private void SignInControlsEnabled(bool enabled)
         {
-            using (var connection = new MySqlConnection(settings))
-            using (var command = connection.CreateCommand())
-            {
-                connection.Open();
-                command.Parameters.AddWithValue("@username", username);
-                if (register)
-                {
-                    byte[] salt = PasswordHasher.CreateSalt();
-                    int iterations = PasswordHasher.DefaultIterations;
-                    command.CommandText = @"INSERT INTO users (username, password_hash, password_salt, password_iterations)
-                                            VALUES (@username, @hash, @salt, @iterations)";
-                    command.Parameters.AddWithValue("@salt", salt);
-                    command.Parameters.AddWithValue("@hash", PasswordHasher.HashPassword(password, salt, iterations));
-                    command.Parameters.AddWithValue("@iterations", iterations);
-                    command.ExecuteNonQuery();
-                    return checked((uint)command.LastInsertedId);
-                }
-                command.CommandText = @"SELECT id, password_hash, password_salt, password_iterations
-                                        FROM users WHERE username = @username";
-                using (var reader = command.ExecuteReader())
-                {
-                    if (!reader.Read()) return 0;
-                    bool valid = PasswordHasher.VerifyPassword(password, (byte[])reader["password_salt"],
-                        Convert.ToInt32(reader["password_iterations"]), (byte[])reader["password_hash"]);
-                    return valid ? Convert.ToUInt32(reader["id"]) : 0;
-                }
-            }
+            signInButton.Enabled = enabled;
+            registerButton.Enabled = enabled;
         }
 
-        private void OpenTasks(uint id)
+        private void OpenTasksForm(TodoSession session)
         {
-            var form = new TaskForm(id);
+            var tasksForm = new TaskForm(session);
+
             passwordTextBox.Clear();
             showpasswordcheckbox.Checked = false;
-            form.FormClosed += (sender, args) =>
+
+            tasksForm.FormClosed += (closedForm, args) =>
             {
-                if (form.LogoutRequested) Show();
-                else Close();
+                if (tasksForm.LogoutRequested)
+                {
+                    Show();
+                    passwordTextBox.Focus();
+                }
+                else
+                {
+                    Close();
+                }
             };
-            form.Show();
+
+            tasksForm.Show();
             Hide();
         }
     }

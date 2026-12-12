@@ -1,9 +1,11 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Configuration;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Runtime.Serialization;
 using System.Threading.Tasks;
 using System.Windows.Forms;
-using MySqlConnector;
 
 namespace To_Do
 {
@@ -17,10 +19,9 @@ namespace To_Do
         private TaskStatusFilter statusFilter;
         private TaskItem currentTask;
         private bool changingSelection;
-        private bool databaseBusy;
-        private DateTimeOffset sessionEndsAtUtc;
-
-        public uint UserId { get; }
+        private bool requestBusy;
+        private readonly TodoSession session;
+        private readonly DateTimeOffset sessionEndsAtUtc;
         public bool LogoutRequested { get; private set; }
 
         public TaskForm()
@@ -38,10 +39,10 @@ namespace To_Do
             ShowTaskAt(-1);
         }
 
-        public TaskForm(uint userId) : this()
+        internal TaskForm(TodoSession session) : this()
         {
-            UserId = userId;
-            sessionEndsAtUtc = DateTimeOffset.UtcNow.AddHours(1);
+            this.session = session;
+            sessionEndsAtUtc = session.ExpiresAtUtc;
             sessionTimer.Interval = 1000;
             sessionTimer.Start();
         }
@@ -50,14 +51,25 @@ namespace To_Do
         {
             base.OnShown(e);
 
-            await RunDatabaseAsync(
-                "загрузки задач",
-                connection => ReadTasks(connection, UserId),
+            await RunApiAsync(
+                () => TodoApiClient.ReadTasksAsync(session.Token),
                 loadedTasks =>
                 {
                     tasks = loadedTasks;
                     RefreshTaskList();
                 });
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (e.CloseReason == CloseReason.UserClosing &&
+                !LogoutRequested &&
+                !CanDiscardDraft())
+            {
+                e.Cancel = true;
+            }
+
+            base.OnFormClosing(e);
         }
 
         private void createTaskButton_Click(object sender, EventArgs e)
@@ -98,9 +110,8 @@ namespace To_Do
             if (answer != DialogResult.Yes || IsDisposed)
                 return;
 
-            await RunDatabaseAsync(
-                "удаления задачи",
-                connection => DeleteTask(connection, UserId, task.Id),
+            await RunApiAsync(
+                () => TodoApiClient.DeleteTaskAsync(session.Token, task.Id),
                 deleted =>
                 {
                     tasks.Remove(task);
@@ -129,9 +140,8 @@ namespace To_Do
             string description = taskDescriptionTextBox.Text;
             bool isCompleted = taskCompletedCheckBox.Checked;
 
-            await RunDatabaseAsync(
-                "сохранения задачи",
-                connection => SaveTask(connection, UserId, original, title, description, isCompleted),
+            await RunApiAsync(
+                () => TodoApiClient.SaveTaskAsync(session.Token, original?.Id, title, description, isCompleted),
                 saved =>
                 {
                     if (saved == null)
@@ -161,14 +171,36 @@ namespace To_Do
             ShowTaskAt(IndexOfCurrentTask());
         }
 
-        private void logoutButton_Click(object sender, EventArgs e)
+        private async void logoutButton_Click(object sender, EventArgs e)
         {
-            Logout();
+            if (!CanDiscardDraft())
+                return;
+
+            await RunApiAsync(async () =>
+            {
+                try
+                {
+                    await TodoApiClient.LogoutAsync(session.Token);
+                    return true;
+                }
+                catch (Exception ex) when (ex is HttpRequestException ||
+                                           ex is TaskCanceledException ||
+                                           ex is TodoApiException)
+                {
+                    return false;
+                }
+            }, confirmed =>
+            {
+                string message = confirmed ? null :
+                    "Вы вышли на этом компьютере. Сервер не подтвердил завершение сессии.";
+
+                ReturnToSignIn(message);
+            });
         }
 
         private void taskListBox_SelectedIndexChanged(object sender, EventArgs e)
         {
-            if (changingSelection || databaseBusy || !EnsureSessionActive())
+            if (changingSelection || requestBusy || !EnsureSessionActive())
                 return;
 
             int requestedIndex = taskListBox.SelectedIndex;
@@ -184,7 +216,7 @@ namespace To_Do
 
         private void statusFilterComboBox_SelectedIndexChanged(object sender, EventArgs e)
         {
-            if (changingSelection || databaseBusy || statusFilterComboBox.SelectedIndex < 0 ||
+            if (changingSelection || requestBusy || statusFilterComboBox.SelectedIndex < 0 ||
                 !EnsureSessionActive())
                 return;
 
@@ -212,49 +244,83 @@ namespace To_Do
 
         private bool EnsureSessionActive()
         {
-            if (IsDisposed || LogoutRequested || UserId == 0)
+            if (IsDisposed || LogoutRequested || session == null)
                 return false;
 
             if (DateTimeOffset.UtcNow < sessionEndsAtUtc)
                 return true;
 
-            sessionTimer.Stop();
-            LogoutRequested = true;
-            MessageBox.Show(this, "Сессия истекла. Войдите снова.", Text,
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
-            Close();
+            ReturnToSignIn("Сессия истекла. Войдите снова.");
             return false;
         }
 
-        private void Logout()
+        private void ReturnToSignIn(string message = null)
         {
+            if (IsDisposed || LogoutRequested)
+                return;
+
             sessionTimer.Stop();
             LogoutRequested = true;
+            try
+            {
+                RememberedSession.Clear();
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                message = (message == null ? "" : message + Environment.NewLine) +
+                    "Не удалось удалить локальные данные автовхода.";
+            }
+
+            if (message != null)
+                MessageBox.Show(this, message, Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+
             Close();
         }
 
         private void UpdateControls()
         {
             bool viewing = editorMode == EditorMode.View;
-            bool canUseEditor = UserId != 0 && !databaseBusy;
+            bool canUseEditor = session != null && !requestBusy;
 
             createTaskButton.Enabled = canUseEditor;
+            logoutButton.Enabled = canUseEditor;
             editTaskButton.Enabled = canUseEditor && viewing && currentTask != null;
             deleteTaskButton.Enabled = editTaskButton.Enabled;
             taskListBox.Enabled = canUseEditor;
             statusFilterComboBox.Enabled = canUseEditor;
+            searchTextBox.Enabled = canUseEditor && viewing;
             taskCompletedCheckBox.Enabled = canUseEditor && !viewing;
-            taskTitleTextBox.ReadOnly = viewing || databaseBusy;
-            taskDescriptionTextBox.ReadOnly = viewing || databaseBusy;
+            taskTitleTextBox.ReadOnly = viewing || requestBusy;
+            taskDescriptionTextBox.ReadOnly = viewing || requestBusy;
             saveTaskButton.Visible = !viewing;
             cancelTaskButton.Visible = !viewing;
             saveTaskButton.Enabled = canUseEditor && !viewing;
             cancelTaskButton.Enabled = saveTaskButton.Enabled;
         }
 
+        private void UpdateTaskCounts()
+        {
+            int total = tasks.Count;
+            int completed = 0;
+
+            foreach (TaskItem task in tasks)
+            {
+                if (task.IsCompleted)
+                    completed++;
+            }
+
+            int active = total - completed;
+
+            taskCountsLabel.Text =
+                $"Всего: {total}    Активных: {active}    Выполнено: {completed}";
+        }
+
         private void RefreshTaskList(uint? selectedTaskId = null, int fallbackIndex = -1)
         {
-            List<TaskItem> visibleTasks = tasks.FindAll(task => MatchesStatus(task, statusFilter));
+            UpdateTaskCounts();
+            string searchText = searchTextBox.Text.Trim();
+
+            List<TaskItem> visibleTasks = tasks.FindAll(task => MatchesStatus(task, statusFilter) && MatchesSearch(task, searchText));
 
             changingSelection = true;
             taskListBox.BeginUpdate();
@@ -313,59 +379,36 @@ namespace To_Do
                 MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
         }
 
-        private async Task RunDatabaseAsync<T>(
-            string operation, Func<MySqlConnection, T> work, Action<T> onSuccess)
+        private async Task RunApiAsync<T>(Func<Task<T>> work, Action<T> onSuccess)
         {
-            if (databaseBusy || !EnsureSessionActive())
+            if (requestBusy || !EnsureSessionActive())
                 return;
 
-            databaseBusy = true;
+            requestBusy = true;
             UpdateControls();
 
             try
             {
-                string connectionString = Environment.GetEnvironmentVariable("TODO_DB_CONNECTION_STRING");
-                if (string.IsNullOrWhiteSpace(connectionString))
-                {
-                    MessageBox.Show(this, "Задайте TODO_DB_CONNECTION_STRING и перезапустите программу.", Text);
-                    return;
-                }
-
-                MySqlConnectionStringBuilder settings;
-                try
-                {
-                    settings = new MySqlConnectionStringBuilder(connectionString) { UseAffectedRows = false };
-                }
-                catch (ArgumentException)
-                {
-                    MessageBox.Show(this, "Проверьте формат строки подключения TodoDb.", Text);
-                    return;
-                }
-                T result = await Task.Run(() =>
-                {
-                    using (var connection = new MySqlConnection(settings.ConnectionString))
-                    {
-                        connection.Open();
-                        return work(connection);
-                    }
-                });
-
+                T result = await work();
                 if (EnsureSessionActive())
                     onSuccess(result);
             }
-            catch (MySqlException ex)
+            catch (TodoApiException ex)
             {
-                if (!IsDisposed)
-                    MessageBox.Show(this, "Ошибка " + operation + ". Код MySQL: " + ex.Number, Text);
+                if (ex.StatusCode == HttpStatusCode.Unauthorized)
+                    ReturnToSignIn(ex.Message);
+                else if (!IsDisposed)
+                    MessageBox.Show(this, ex.Message, Text);
             }
-            catch (ConfigurationErrorsException)
+            catch (Exception ex) when (ex is HttpRequestException || ex is TaskCanceledException ||
+                ex is SerializationException || ex is FormatException)
             {
                 if (!IsDisposed)
-                    MessageBox.Show(this, "Проверьте конфигурацию App.config.", Text);
+                    MessageBox.Show(this, "Проверьте, что сервер To-Do запущен на 127.0.0.1:8080.", Text);
             }
             finally
             {
-                databaseBusy = false;
+                requestBusy = false;
                 if (!IsDisposed)
                     UpdateControls();
             }
@@ -380,111 +423,26 @@ namespace To_Do
                 .ToLocalTime().ToString("dd.MM.yyyy HH:mm");
         }
 
+        private static bool MatchesSearch(TaskItem task, string searchText)
+        {
+            if (searchText.Length == 0)
+                return true;
+
+            string title = task.Title ?? "";
+            string description = task.Description ?? "";
+
+            return title.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0
+                || description.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         private static bool MatchesStatus(TaskItem task, TaskStatusFilter filter)
         {
             return filter == TaskStatusFilter.All || task.IsCompleted == (filter == TaskStatusFilter.Completed);
         }
 
-        private static List<TaskItem> ReadTasks(MySqlConnection connection, uint userId)
+        private void searchTextBox_TextChanged(object sender, EventArgs e)
         {
-            const string sql = @"SELECT id, title, description, created_at_utc, is_completed
-                                 FROM todo_tasks
-                                 WHERE user_id = @userId
-                                 ORDER BY id DESC";
-
-            var tasks = new List<TaskItem>();
-            using (var command = new MySqlCommand(sql, connection))
-            {
-                command.Parameters.AddWithValue("@userId", userId);
-
-                using (var reader = command.ExecuteReader())
-                {
-                    int date = reader.GetOrdinal("created_at_utc");
-                    int description = reader.GetOrdinal("description");
-
-                    while (reader.Read())
-                    {
-                        tasks.Add(new TaskItem(
-                            reader.GetUInt32("id"),
-                            reader.GetString("title"),
-                            reader.IsDBNull(description) ? "" : reader.GetString(description),
-                            reader.IsDBNull(date) ? (DateTime?)null : reader.GetDateTime(date),
-                            reader.GetBoolean("is_completed")));
-                    }
-                }
-            }
-
-            return tasks;
-        }
-
-        private static TaskItem SaveTask(
-            MySqlConnection connection, uint userId, TaskItem original, string title, string description,
-            bool isCompleted)
-        {
-            const string insertSql = @"INSERT INTO todo_tasks (user_id, title, description, created_at_utc, is_completed)
-                                      VALUES (@userId, @title, @description, @createdAt, @isCompleted)";
-            const string updateSql = @"UPDATE todo_tasks
-                                      SET title = @title, description = @description, is_completed = @isCompleted
-                                      WHERE id = @taskId AND user_id = @userId";
-
-            bool creating = original == null;
-            using (var command = new MySqlCommand(creating ? insertSql : updateSql, connection))
-            {
-                command.Parameters.AddWithValue("@userId", userId);
-                command.Parameters.AddWithValue("@title", title);
-                command.Parameters.AddWithValue("@description", description);
-                command.Parameters.AddWithValue("@isCompleted", isCompleted);
-
-                if (creating)
-                {
-                    DateTime now = DateTime.UtcNow;
-                    DateTime createdAt = now.AddTicks(-(now.Ticks % TimeSpan.TicksPerSecond));
-                    command.Parameters.AddWithValue("@createdAt", createdAt);
-                    command.ExecuteNonQuery();
-
-                    return new TaskItem(checked((uint)command.LastInsertedId), title, description, createdAt, isCompleted);
-                }
-
-                command.Parameters.AddWithValue("@taskId", original.Id);
-                return command.ExecuteNonQuery() == 0
-                    ? null
-                    : new TaskItem(original.Id, title, description, original.CreatedAtUtc, isCompleted);
-            }
-        }
-
-        private static bool DeleteTask(MySqlConnection connection, uint userId, uint taskId)
-        {
-            const string sql = "DELETE FROM todo_tasks WHERE id = @taskId AND user_id = @userId";
-
-            using (var command = new MySqlCommand(sql, connection))
-            {
-                command.Parameters.AddWithValue("@userId", userId);
-                command.Parameters.AddWithValue("@taskId", taskId);
-                return command.ExecuteNonQuery() != 0;
-            }
-        }
-
-        private sealed class TaskItem
-        {
-            public uint Id { get; }
-            public string Title { get; }
-            public string Description { get; }
-            public DateTime? CreatedAtUtc { get; }
-            public bool IsCompleted { get; }
-
-            public TaskItem(uint id, string title, string description, DateTime? createdAtUtc, bool isCompleted)
-            {
-                Id = id;
-                Title = title;
-                Description = description;
-                CreatedAtUtc = createdAtUtc;
-                IsCompleted = isCompleted;
-            }
-
-            public override string ToString()
-            {
-                return (IsCompleted ? "Выполнено — " : "Ожидает — ") + Title;
-            }
+            RefreshTaskList(currentTask?.Id);
         }
     }
 }
